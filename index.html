@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face Recognition</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #101719; color: #e9f4f3; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1120px; margin: auto; padding: clamp(18px, 5vw, 64px); }
+    h1 { margin: 0 0 6px; font-size: clamp(30px, 5vw, 48px); letter-spacing: -.04em; }
+    h2 { margin: 0 0 12px; font-size: 20px; }
+    p { margin: 0 0 14px; color: #bdcfcd; }
+    .layout { display: grid; grid-template-columns: minmax(0, 335px) minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 26px; }
+    section { border: 1px solid #365052; border-radius: 16px; background: #172326; padding: clamp(14px, 2vw, 24px); }
+    fieldset { display: grid; gap: 8px; border: 1px solid #365052; border-radius: 10px; margin: 0 0 12px; padding: 10px; min-width: 0; }
+    legend { padding: 0 5px; color: #b5d9d3; }
+    label { display: grid; gap: 3px; font-size: .875rem; }
+    input { width: 100%; min-width: 0; color: inherit; font: inherit; }
+    input[type="text"] { border: 1px solid #486263; border-radius: 7px; padding: 7px; background: #111b1d; }
+    button { cursor: pointer; border: 1px solid transparent; border-radius: 8px; padding: 8px 13px; background: #a8f1d6; color: #10251d; font: inherit; font-weight: 650; }
+    button.secondary { background: #203336; color: #e9f4f3; border-color: #486263; }
+    button:disabled { opacity: .48; cursor: default; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+    .stage { position: relative; display: grid; place-items: center; min-height: 150px; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 10px; background: #0a1011; }
+    video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+    canvas { pointer-events: none; }
+    .status { min-height: 1.5em; margin-bottom: 0; }
+    .error { color: #ffc1ac; }
+    .privacy { margin-top: 17px; font-size: .875rem; }
+    [hidden] { display: none !important; }
+    @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Face Recognition</h1>
+    <p>Add 1–3 reference photos, then start the camera to match faces.</p>
+    <div class="layout">
+      <section aria-labelledby="references-title">
+        <h2 id="references-title">Reference photos</h2>
+        <p>Use one clear face per photo.</p>
+        <form id="references">
+          <fieldset><legend>Photo 1</legend><label>Name <input type="text" maxlength="50" autocomplete="off"></label><label>Image <input type="file" accept="image/*"></label></fieldset>
+          <fieldset><legend>Photo 2</legend><label>Name <input type="text" maxlength="50" autocomplete="off"></label><label>Image <input type="file" accept="image/*"></label></fieldset>
+          <fieldset><legend>Photo 3</legend><label>Name <input type="text" maxlength="50" autocomplete="off"></label><label>Image <input type="file" accept="image/*"></label></fieldset>
+          <div class="controls"><button id="load" type="submit" disabled>Load references</button><button id="reset" class="secondary" type="reset" disabled>Clear</button></div>
+        </form>
+        <p class="status" id="reference-status" role="status">Loading face models and Python…</p>
+        <button class="secondary" id="retry" hidden>Retry setup</button>
+        <noscript><p>Enable JavaScript to load the webcam and Python runtime.</p></noscript>
+      </section>
+      <section aria-labelledby="camera-title">
+        <h2 id="camera-title">Camera</h2>
+        <div class="stage">
+          <p id="placeholder">Camera is off</p>
+          <video muted playsinline hidden></video>
+          <canvas aria-hidden="true" hidden></canvas>
+        </div>
+        <div class="controls"><button id="start" disabled>Start camera</button><button class="secondary" id="stop" disabled>Stop camera</button></div>
+        <p class="status" id="camera-status" role="status">Load references to start.</p>
+      </section>
+    </div>
+    <p class="privacy">Reference photos and webcam frames are processed in this tab. Closing or refreshing clears the references.</p>
+  </main>
+  <script type="module">
+    const form = document.querySelector('#references');
+    const rows = [...form.querySelectorAll('fieldset')];
+    const load = document.querySelector('#load');
+    const reset = document.querySelector('#reset');
+    const retry = document.querySelector('#retry');
+    const start = document.querySelector('#start');
+    const stop = document.querySelector('#stop');
+    const referenceStatus = document.querySelector('#reference-status');
+    const cameraStatus = document.querySelector('#camera-status');
+    const placeholder = document.querySelector('#placeholder');
+    const video = document.querySelector('video');
+    const canvas = document.querySelector('canvas');
+    const context = canvas.getContext('2d');
+    const runtimeUrl = 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
+    const apiUrl = 'https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js';
+    const modelsUrl = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights';
+    const pendingScripts = new Map();
+    let faceapi;
+    let matcher;
+    let references = [];
+    let referencesJson = '[]';
+    let busy = false;
+    let session = 0;
+    let cameraActive = false;
+    let timer;
+
+    function status(element, message, error = false) {
+      if (element.textContent !== message) element.textContent = message;
+      element.classList.toggle('error', error);
+    }
+
+    function updateControls() {
+      const locked = busy || cameraActive;
+      rows.forEach(row => { row.disabled = locked; });
+      load.disabled = !matcher || locked;
+      reset.disabled = !matcher || locked;
+      start.disabled = !matcher || locked || references.length === 0;
+      stop.disabled = !cameraActive;
+    }
+
+    function loadScript(url) {
+      if (!pendingScripts.has(url)) {
+        const script = document.createElement('script');
+        const loading = new Promise((resolve, reject) => {
+          script.onload = resolve;
+          script.onerror = () => { script.remove(); reject(new Error('Could not load ' + url)); };
+          script.src = url;
+          document.head.append(script);
+        }).catch(error => { pendingScripts.delete(url); throw error; });
+        pendingScripts.set(url, loading);
+      }
+      return pendingScripts.get(url);
+    }
+
+    async function initialize() {
+      retry.hidden = true;
+      busy = true;
+      updateControls();
+      status(referenceStatus, 'Loading face models and Python…');
+      try {
+        const [, runtime, source] = await Promise.all([
+          loadScript(apiUrl),
+          loadScript(runtimeUrl + 'pyodide.js').then(() => window.loadPyodide({ indexURL: runtimeUrl })),
+          fetch('./recognition.py').then(response => {
+            if (!response.ok) throw new Error('Could not load the Python matcher');
+            return response.text();
+          }),
+        ]);
+        faceapi = window.faceapi;
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri(modelsUrl),
+          faceapi.nets.faceLandmark68TinyNet.loadFromUri(modelsUrl),
+          faceapi.nets.faceRecognitionNet.loadFromUri(modelsUrl),
+        ]);
+        runtime.runPython(source);
+        matcher = runtime.globals.get('identify_frame');
+        status(referenceStatus, 'Ready. Add your reference photos.');
+      } catch (error) {
+        console.error(error);
+        status(referenceStatus, 'Setup failed. Check your connection, then retry.', true);
+        retry.hidden = false;
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    }
+
+    function describe(input) {
+      const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+      return faceapi.detectAllFaces(input, options).withFaceLandmarks(true).withFaceDescriptors();
+    }
+
+    async function describePhoto(file) {
+      const url = URL.createObjectURL(file);
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        const scale = Math.min(1, 960 / Math.max(image.naturalWidth, image.naturalHeight));
+        const photo = document.createElement('canvas');
+        photo.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        photo.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        photo.getContext('2d').drawImage(image, 0, 0, photo.width, photo.height);
+        return await describe(photo);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function clearReferences() {
+      references = [];
+      referencesJson = '[]';
+      status(referenceStatus, 'Load the current reference photos.');
+      status(cameraStatus, 'Load references to start.');
+      updateControls();
+    }
+
+    form.addEventListener('input', clearReferences);
+    form.addEventListener('reset', clearReferences);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!matcher || busy || cameraActive) return;
+      busy = true;
+      updateControls();
+      status(referenceStatus, 'Reading reference photos…');
+      try {
+        const next = [];
+        for (const [index, row] of rows.entries()) {
+          const name = row.querySelector('input[type="text"]').value.trim();
+          const file = row.querySelector('input[type="file"]').files[0];
+          if (!name && !file) continue;
+          const photoLabel = 'Photo ' + (index + 1) + ': ';
+          if (!name || !file) throw new Error(photoLabel + 'provide both a name and an image.');
+          if (name.toLowerCase() === 'unknown') throw new Error(photoLabel + 'choose a name other than Unknown.');
+          if (file.size > 20 * 1024 * 1024) throw new Error(photoLabel + 'choose an image under 20 MB.');
+          let faces;
+          try { faces = await describePhoto(file); }
+          catch (error) { console.error(error); throw new Error(photoLabel + 'could not process this image.'); }
+          if (faces.length !== 1) throw new Error(photoLabel + 'expected one face, found ' + faces.length + '.');
+          next.push([name, Array.from(faces[0].descriptor)]);
+        }
+        if (next.length === 0) throw new Error('Add at least one reference photo.');
+        references = next;
+        referencesJson = JSON.stringify(next);
+        status(referenceStatus, 'Loaded ' + next.length + (next.length === 1 ? ' photo.' : ' photos.'));
+        status(cameraStatus, 'Ready to start the camera.');
+      } catch (error) {
+        clearReferences();
+        status(referenceStatus, error.message, true);
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    });
+
+    function paint(faces, names) {
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.parentElement.style.aspectRatio = canvas.width + ' / ' + canvas.height;
+      }
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      const size = Math.max(16, Math.round(canvas.width / 32));
+      context.font = '600 ' + size + 'px system-ui';
+      context.lineWidth = Math.max(2, canvas.width / 220);
+      faces.forEach((face, index) => {
+        const { x, y, width, height } = face.detection.box;
+        const name = names[index];
+        const color = name === 'Unknown' ? '#ffbf70' : '#a8f1d6';
+        context.strokeStyle = color;
+        context.strokeRect(x, y, width, height);
+        const labelWidth = Math.min(canvas.width, context.measureText(name).width + 14);
+        const labelX = Math.min(Math.max(0, x), canvas.width - labelWidth);
+        const labelY = Math.max(0, y - size - 9);
+        context.fillStyle = color;
+        context.fillRect(labelX, labelY, labelWidth, size + 9);
+        context.fillStyle = '#10251d';
+        context.fillText(name, labelX + 7, labelY + size, labelWidth - 14);
+      });
+    }
+
+    function stopCamera(message = 'Camera stopped.', error = false) {
+      session++;
+      clearTimeout(timer);
+      video.srcObject?.getTracks().forEach(track => track.stop());
+      video.srcObject = null;
+      video.hidden = true;
+      canvas.hidden = true;
+      placeholder.hidden = false;
+      cameraActive = false;
+      status(cameraStatus, message, error);
+      updateControls();
+    }
+
+    async function recognizeFrame(activeSession) {
+      if (session !== activeSession) return;
+      try {
+        if (video.readyState >= 2 && video.videoWidth > 0) {
+          const faces = await describe(video);
+          if (session !== activeSession) return;
+          const descriptors = faces.map(face => Array.from(face.descriptor));
+          const names = JSON.parse(matcher(JSON.stringify(descriptors), referencesJson));
+          paint(faces, names);
+          status(cameraStatus, names.length ? names.join(', ') : 'No face detected.');
+        }
+        timer = setTimeout(() => recognizeFrame(activeSession), 180);
+      } catch (error) {
+        if (session !== activeSession) return;
+        console.error(error);
+        stopCamera('Face detection failed. Try starting the camera again.', true);
+      }
+    }
+
+    start.addEventListener('click', async () => {
+      if (!references.length || cameraActive || busy) return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        status(cameraStatus, 'Camera access requires a supported browser and HTTPS or localhost.', true);
+        return;
+      }
+      const activeSession = ++session;
+      cameraActive = true;
+      updateControls();
+      status(cameraStatus, 'Waiting for camera permission…');
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 } }, audio: false });
+        if (session !== activeSession) { stream.getTracks().forEach(track => track.stop()); return; }
+        video.srcObject = stream;
+        stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+          if (session === activeSession) stopCamera('Camera disconnected.', true);
+        }));
+        await video.play();
+        if (session !== activeSession) return;
+        placeholder.hidden = true;
+        video.hidden = false;
+        canvas.hidden = false;
+        status(cameraStatus, 'Looking for faces…');
+        recognizeFrame(activeSession);
+      } catch (error) {
+        if (session !== activeSession) return;
+        const messages = {
+          NotAllowedError: 'Camera access was denied. Allow it in the browser and try again.',
+          NotFoundError: 'No camera was found.',
+          NotReadableError: 'The camera is unavailable. Close other apps using it and try again.',
+        };
+        stopCamera(messages[error.name] || 'Could not open the camera.', true);
+      }
+    });
+    stop.addEventListener('click', () => stopCamera());
+    window.addEventListener('pagehide', () => { if (cameraActive) stopCamera(); });
+    retry.addEventListener('click', initialize);
+    initialize();
+  </script>
+</body>
+</html>
